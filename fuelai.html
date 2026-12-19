@@ -187,219 +187,155 @@
     }
   }
 
-  // Google Sheets sync — same columns as the CSV backup
-  function buildSheetRows(foodLogs, workouts, measurements) {
-    const food = [["Date","Meal","Food","Calories","Protein(g)","Carbs(g)","Fat(g)"]];
-    Object.entries(foodLogs).sort(([a],[b])=>a.localeCompare(b)).forEach(([date,meals])=>{
-      MEALS.forEach(meal=>(meals[meal]||[]).forEach(f=>{
-        food.push([date,meal,f.name,Math.round(f.calories),Math.round(f.protein),Math.round(f.carbs),Math.round(f.fat)]);
-      }));
-    });
-    const wk = [["Date","Workout","Type","Muscle Group","Duration(min)","Calories Burned","Notes","Exercises"]];
-    [...workouts].sort((a,b)=>a.date.localeCompare(b.date)).forEach(w=>{
-      const ex=(w.exercises||[]).map(e=>e.name+(e.sets?" "+e.sets+"x"+e.reps:"")+(e.weight?" @"+e.weight+"lbs":"")).join("; ");
-      wk.push([w.date,w.name,w.type,w.muscleGroup,w.duration||"",w.calories||"",w.notes||"",ex]);
-    });
-    const ms = [["Date","Weight(lbs)","Waist(in)","Notes"]];
-    [...measurements].sort((a,b)=>a.date.localeCompare(b.date)).forEach(m=>{
-      ms.push([m.date,m.weight||"",m.waist||"",m.notes||""]);
-    });
-    return { food, workouts: wk, measurements: ms };
-  }
+  // ── Google Sheets sync ────────────────────────────────────────────
+  // The sheet (via an Apps Script web app) is shared with the app. Each sync sends
+  // what changed locally since the last sync (upserts + deletes, worked out by
+  // comparing against a snapshot) and gets the whole merged data set back.
+  const SYNC_FIELDS = {
+    food:         ["date","meal","name","calories","protein","carbs","fat","id"],
+    workouts:     ["date","name","type","muscleGroup","duration","calories","notes","exercisesText","exercisesJSON","id"],
+    measurements: ["date","weight","waist","notes","id"],
+  };
+  const SYNC_NUMERIC = new Set(["calories","protein","carbs","fat","duration","weight","waist"]);
+  const SNAP_KEY = "ft_sync_snapshot_v1";
+  const DEFAULT_SYNC_URL = "https://script.google.com/macros/s/AKfycbxi10HW4mxhK7Q7AFCmAWZtwPilYKnYGz9qrZEnXYFZbi8trebE3vrujIJvEwI1TZAK/exec";
 
-  async function syncToSheets(url, token, data, force=false) {
-    // text/plain avoids a CORS preflight, which Apps Script doesn't answer
-    let res;
-    try {
-      res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "text/plain;charset=utf-8" },
-        body: JSON.stringify({ token, force, ...data }),
+  function exercisesToText(exs) {
+    return (exs||[]).map(e=>e.name+(e.sets?" "+e.sets+"x"+e.reps:"")+(e.weight?" @"+e.weight+"lbs":"")).join("; ");
+  }
+  function textToExercises(s) {
+    return String(s||"").split(";").map(t=>t.trim()).filter(Boolean).map(t=>{
+      const m=t.match(/^(.*?)(?:\s+(\d+)\s*x\s*(\d+))?(?:\s+@\s*([\d.]+)\s*lbs?)?$/i);
+      return {name:(m&&m[1])||t, sets:(m&&m[2])||"", reps:(m&&m[3])||"", weight:(m&&m[4])||""};
+    });
+  }
+  function normRow(kind, r) {
+    const o = {};
+    SYNC_FIELDS[kind].forEach(f=>{
+      const v = r[f];
+      if (SYNC_NUMERIC.has(f)) o[f] = (v===""||v==null||isNaN(+v)) ? "" : +v;
+      else o[f] = v==null ? "" : String(v);
+    });
+    return o;
+  }
+  // App state -> {kind: {id: row}}
+  function stateToRows({foodLogs, workouts, measurements}) {
+    const food = {}, wk = {}, ms = {};
+    Object.entries(foodLogs||{}).forEach(([date,meals])=>{
+      Object.entries(meals||{}).forEach(([meal,items])=>{
+        (items||[]).forEach(f=>{
+          const r = normRow("food",{date,meal,name:f.name,calories:f.calories,protein:f.protein,carbs:f.carbs,fat:f.fat,id:f.id});
+          food[r.id]=r;
+        });
       });
-    } catch(e) { const err = new Error("no connection"); err.offline = true; throw err; }
-    let out;
-    try { out = await res.json(); } catch(e) { throw new Error("Bad response (status "+res.status+") — check the web app URL and access setting"); }
-    if (!out.ok) throw new Error(out.error || "Sync failed");
-    const skipped = Object.entries(out.result||{}).filter(([,v])=>String(v).startsWith("skipped"));
-    if (skipped.length) throw new Error(skipped.map(([k,v])=>k+": "+v).join("; "));
+    });
+    (workouts||[]).forEach(w=>{
+      const exs = w.exercises||[];
+      const r = normRow("workouts",{...w,exercisesText:exercisesToText(exs),exercisesJSON:exs.length?JSON.stringify(exs):""});
+      wk[r.id]=r;
+    });
+    (measurements||[]).forEach(m=>{ const r = normRow("measurements",m); ms[r.id]=r; });
+    return {food, workouts:wk, measurements:ms};
+  }
+  // {kind: {id: row}} -> app state (keeps extra fields such as AI notes from the previous state)
+  function rowsToState(rows, prev) {
+    const prevFood = {}; Object.values(prev.foodLogs||{}).forEach(ms=>Object.values(ms||{}).forEach(items=>(items||[]).forEach(f=>{prevFood[String(f.id)]=f;})));
+    const prevW = {}; (prev.workouts||[]).forEach(w=>{prevW[String(w.id)]=w;});
+    const prevM = {}; (prev.measurements||[]).forEach(m=>{prevM[String(m.id)]=m;});
+    const foodLogs = {};
+    Object.values(rows.food).sort((a,b)=>a.date.localeCompare(b.date)).forEach(r=>{
+      const meal = MEALS.includes(r.meal) ? r.meal : "Snacks";
+      const day = foodLogs[r.date] || (foodLogs[r.date] = {});
+      (day[meal] || (day[meal] = [])).push({...(prevFood[r.id]||{}), id:r.id, name:r.name,
+        calories:+r.calories||0, protein:+r.protein||0, carbs:+r.carbs||0, fat:+r.fat||0});
+    });
+    const workouts = Object.values(rows.workouts).map(r=>{
+      let exercises = [];
+      if (r.exercisesJSON) { try { exercises = JSON.parse(r.exercisesJSON); } catch {} }
+      else if (r.exercisesText) exercises = textToExercises(r.exercisesText);
+      return {...(prevW[r.id]||{}), id:r.id, date:r.date, name:r.name, type:r.type||"Other",
+        muscleGroup:r.muscleGroup||"Full Body", duration:+r.duration||0, calories:+r.calories||0, notes:r.notes, exercises};
+    }).sort((a,b)=>b.date.localeCompare(a.date));
+    const measurements = Object.values(rows.measurements).map(r=>({...(prevM[r.id]||{}), id:r.id, date:r.date,
+      weight:r.weight===""?null:+r.weight, waist:r.waist===""?null:+r.waist, notes:r.notes}))
+      .sort((a,b)=>b.date.localeCompare(a.date));
+    return {foodLogs, workouts, measurements};
+  }
+  // What changed going from rows a to rows b
+  function diffRows(a, b) {
+    const ups = {}, dels = {}; let count = 0;
+    Object.keys(SYNC_FIELDS).forEach(k=>{
+      const A = (a&&a[k])||{}, B = b[k]||{};
+      ups[k] = Object.values(B).filter(r=>!A[r.id] || JSON.stringify(A[r.id])!==JSON.stringify(r));
+      dels[k] = Object.keys(A).filter(id=>!B[id]);
+      count += ups[k].length + dels[k].length;
+    });
+    return {upserts:ups, deletes:dels, count};
+  }
+  function applyDiff(rows, d) {
+    const out = {};
+    Object.keys(SYNC_FIELDS).forEach(k=>{
+      out[k] = {...rows[k]};
+      d.deletes[k].forEach(id=>{ delete out[k][id]; });
+      d.upserts[k].forEach(r=>{ out[k][r.id]=r; });
+    });
     return out;
   }
-
-  // CSV parsing helper — handles quoted fields
-  function parseCSVRow(line) {
-    const fields = [];
-    let cur = "", inQ = false;
-    for (let i = 0; i < line.length; i++) {
-      const ch = line[i];
-      if (ch === '"') {
-        if (inQ && line[i+1] === '"') { cur += '"'; i++; }
-        else inQ = !inQ;
-      } else if (ch === ',' && !inQ) {
-        fields.push(cur.trim()); cur = "";
-      } else cur += ch;
-    }
-    fields.push(cur.trim());
-    return fields;
+  function loadSnap() { try { return JSON.parse(localStorage.getItem(SNAP_KEY)||"null"); } catch { return null; } }
+  function saveSnap(s) { try { s ? localStorage.setItem(SNAP_KEY, JSON.stringify(s)) : localStorage.removeItem(SNAP_KEY); } catch {} }
+  function parseSyncCode(code) {
+    const s = String(code||"").trim();
+    const i = s.lastIndexOf("#");
+    if (i<0) return /^[A-Za-z0-9_-]{8,}$/.test(s) ? {url:DEFAULT_SYNC_URL, token:s} : null;
+    const url = s.slice(0,i).trim(), token = s.slice(i+1).trim();
+    if (!/^https:\/\/script\.google(usercontent)?\.com\//.test(url) || !token) return null;
+    return {url, token};
+  }
+  async function postSync(cfg, payload) {
+    let res, data;
+    try { res = await fetch(cfg.url, {method:"POST", body:JSON.stringify({token:cfg.token, ...payload})}); }
+    catch(e) { const err=new Error("Can't reach the sheet ("+e.message+")"); err.offline=true; throw err; }
+    try { data = await res.json(); } catch { throw new Error("Unexpected reply from the sheet (status "+res.status+"). Is the script deployed with access 'Anyone'?"); }
+    if (!data.ok) throw new Error(data.error||"Sync failed");
+    const rows = {};
+    Object.keys(SYNC_FIELDS).forEach(k=>{ rows[k]={}; (data.data[k]||[]).forEach(r=>{ const n=normRow(k,r); rows[k][n.id]=n; }); });
+    return rows;
   }
 
-  function importFoodCSV(file, foodLogs, setFoodLogs, onDone) {
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const lines = e.target.result.split(/\r?\n/).filter(l => l.trim());
-      let imported = 0, skipped = 0;
-      const next = { ...foodLogs };
-      lines.slice(1).forEach(line => {
-        const [date, meal, name, calories, protein, carbs, fat] = parseCSVRow(line);
-        if (!date || !meal || !name || !MEALS.includes(meal)) { skipped++; return; }
-        const food = {
-          id: Date.now() + Math.random(),
-          name,
-          calories: +calories || 0,
-          protein:  +protein  || 0,
-          carbs:    +carbs    || 0,
-          fat:      +fat      || 0,
-        };
-        if (!next[date]) next[date] = {};
-        if (!next[date][meal]) next[date][meal] = [];
-        next[date][meal].push(food);
-        imported++;
-      });
-      setFoodLogs(next);
-      onDone(imported, skipped);
-    };
-    reader.readAsText(file);
-  }
-
-  function importWorkoutsCSV(file, workouts, setWorkouts, onDone) {
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const lines = e.target.result.split(/\r?\n/).filter(l => l.trim());
-      let imported = 0, skipped = 0;
-      const added = [];
-      lines.slice(1).forEach(line => {
-        const [date, name, type, muscleGroup, duration, calories, notes] = parseCSVRow(line);
-        if (!date || !name) { skipped++; return; }
-        added.push({
-          id: Date.now() + Math.random(),
-          date, name, type: type || "Other",
-          muscleGroup: muscleGroup || "Full Body",
-          duration: +duration || 0,
-          calories: +calories || 0,
-          notes: notes || "",
-          exercises: [],
-        });
-        imported++;
-      });
-      setWorkouts([...added].sort((a,b) => b.date.localeCompare(a.date)));
-      onDone(imported, skipped);
-    };
-    reader.readAsText(file);
-  }
-
-  function importMeasurementsCSV(file, setMeasurements, onDone) {
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const lines = e.target.result.split(/\r?\n/).filter(l => l.trim());
-      let imported = 0, skipped = 0;
-      const added = [];
-      lines.slice(1).forEach(line => {
-        const [date, weight, waist, notes] = parseCSVRow(line);
-        if (!date || (!weight && !waist)) { skipped++; return; }
-        added.push({ id: Date.now()+Math.random(), date, weight:weight?+weight:null, waist:waist?+waist:null, notes:notes||"" });
-        imported++;
-      });
-      setMeasurements([...added].sort((a,b) => b.date.localeCompare(a.date)));
-      onDone(imported, skipped);
-    };
-    reader.readAsText(file);
-  }
-
-  // Styles
-  const S = {
-    app:  {fontFamily:"'SF Pro Display',-apple-system,BlinkMacSystemFont,sans-serif",background:"#080C10",minHeight:"100dvh",color:"#fff",maxWidth:430,margin:"0 auto",position:"relative"},
-    hdr:  {padding:"calc(52px + env(safe-area-inset-top,0px)) 20px 16px"},
-    card: {background:"rgba(255,255,255,0.04)",borderRadius:18,padding:18,border:"1px solid rgba(255,255,255,0.07)",marginBottom:14},
-    secT: {fontSize:11,color:"rgba(255,255,255,0.35)",textTransform:"uppercase",letterSpacing:1.5,marginBottom:14,fontWeight:700},
-    btn:  (v="primary")=>({
-      background: v==="primary"?"linear-gradient(135deg,#34D27B,#22C55E)":v==="danger"?"rgba(248,113,113,0.15)":"rgba(255,255,255,0.07)",
-      border: v==="danger"?"1px solid rgba(248,113,113,0.3)":v==="primary"?"none":"1px solid rgba(255,255,255,0.1)",
-      borderRadius:13, color:v==="danger"?"#F87171":"#fff", fontWeight:700, fontSize:14, padding:"13px 20px",
-      cursor:"pointer", width:"100%", letterSpacing:0.2, WebkitAppearance:"none",
-    }),
-    inp:  {background:"rgba(255,255,255,0.06)",border:"1px solid rgba(255,255,255,0.1)",borderRadius:11,color:"#fff",fontSize:15,padding:"11px 13px",width:"100%",outline:"none",boxSizing:"border-box",WebkitAppearance:"none"},
-    lbl:  {fontSize:11,color:"rgba(255,255,255,0.4)",textTransform:"uppercase",letterSpacing:1,marginBottom:6,display:"block",fontWeight:600},
-    mdl:  {position:"fixed",inset:0,background:"rgba(0,0,0,0.8)",backdropFilter:"blur(10px)",WebkitBackdropFilter:"blur(10px)",zIndex:100,display:"flex",alignItems:"flex-end"},
-    mdlC: {background:"#111820",borderRadius:"22px 22px 0 0",padding:"22px 20px",paddingBottom:"max(40px,calc(20px + env(safe-area-inset-bottom)))",width:"100%",border:"1px solid rgba(255,255,255,0.09)",maxHeight:"92dvh",overflowY:"auto",boxSizing:"border-box"},
-    pill: (c)=>({display:"inline-flex",alignItems:"center",padding:"3px 10px",borderRadius:20,fontSize:11,fontWeight:700,background:c+"18",color:c,border:"1px solid "+c+"33"}),
-    nav:  {position:"fixed",bottom:0,left:"50%",transform:"translateX(-50%)",width:"100%",maxWidth:430,background:"rgba(8,12,16,0.95)",backdropFilter:"blur(20px)",WebkitBackdropFilter:"blur(20px)",borderTop:"1px solid rgba(255,255,255,0.07)",display:"flex",paddingTop:10,paddingBottom:"max(24px,env(safe-area-inset-bottom,16px))",zIndex:50},
-    navI: (a)=>({flex:1,textAlign:"center",cursor:"pointer",color:a?"#34D27B":"rgba(255,255,255,0.28)",fontSize:10,fontWeight:700,textTransform:"uppercase",letterSpacing:0.8}),
-    xBtn: {background:"none",border:"none",color:"rgba(255,255,255,0.25)",cursor:"pointer",fontSize:22,padding:"0 4px",lineHeight:1},
-    closeBtn: {background:"none",border:"none",color:"rgba(255,255,255,0.4)",fontSize:28,cursor:"pointer",lineHeight:1,padding:"0 4px"},
-  };
-
-  // Small components
-  function MacroBar({label,current,goal,color}) {
-    const pct = Math.min(current/goal,1);
+  function SyncModal({cfg, status, onConnect, onDisconnect, onSyncNow, onClose}) {
+    const [code,setCode]=useState("");
+    const [err,setErr]=useState(null);
+    const ago = status.at ? Math.max(0,Math.round((Date.now()-status.at)/60000)) : null;
     return (
-      <div style={{marginBottom:10}}>
-        <div style={{display:"flex",justifyContent:"space-between",marginBottom:5}}>
-          <span style={{color,fontSize:12,fontWeight:700,textTransform:"uppercase",letterSpacing:1}}>{label}</span>
-          <span style={{color:"rgba(255,255,255,0.45)",fontSize:12}}>{Math.round(current)}g / {goal}g</span>
-        </div>
-        <div style={{height:5,borderRadius:3,background:"rgba(255,255,255,0.08)"}}>
-          <div style={{height:"100%",borderRadius:3,background:color,width:(pct*100)+"%",transition:"width 0.5s ease"}} />
-        </div>
-      </div>
-    );
-  }
-
-  function ConfidenceBadge({confidence}) {
-    const map={high:["#34D27B","✓ High"],medium:["#FBBF24","~ Medium"],low:["#F87171","⚠ Low"]};
-    const [c,l]=map[confidence]||map.medium;
-    return <span style={{fontSize:11,fontWeight:700,color:c,background:c+"18",border:"1px solid "+c+"33",borderRadius:20,padding:"2px 9px"}}>{l} confidence</span>;
-  }
-
-  function Spinner() {
-    return <div style={{width:16,height:16,border:"2px solid rgba(255,255,255,0.3)",borderTop:"2px solid #fff",borderRadius:"50%",animation:"spin 0.7s linear infinite",display:"inline-block"}} />;
-  }
-
-  function MHdr({title,sub,onClose}) {
-    return (
-      <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:20}}>
-        <div>
-          <div style={{fontSize:19,fontWeight:800}}>{title}</div>
-          {sub && <div style={{fontSize:12,color:"rgba(255,255,255,0.35)",marginTop:2}}>{sub}</div>}
-        </div>
-        <button onClick={onClose} style={S.closeBtn}>×</button>
-      </div>
-    );
-  }
-
-  // API Key screen
-  function ApiKeyScreen({onSave}) {
-    const [key,setKey]=useState("");
-    const [show,setShow]=useState(false);
-    return (
-      <div style={{...S.app,display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",padding:"40px 28px",minHeight:"100dvh"}}>
-        <div style={{fontSize:52,marginBottom:20}}>⚡</div>
-        <div style={{fontSize:26,fontWeight:900,marginBottom:8,letterSpacing:-0.5}}>FuelAI</div>
-        <div style={{fontSize:14,color:"rgba(255,255,255,0.45)",marginBottom:36,textAlign:"center",lineHeight:1.6}}>
-          AI-powered calorie and macro tracking.<br/>Enter your Anthropic API key to get started.
-        </div>
-        <div style={{width:"100%",marginBottom:12}}>
-          <label style={S.lbl}>Anthropic API Key</label>
-          <div style={{position:"relative"}}>
-            <input style={{...S.inp,paddingRight:44}} type={show?"text":"password"} placeholder="sk-ant-..."
-              value={key} onChange={e=>setKey(e.target.value)} autoComplete="off" autoCorrect="off" spellCheck="false" />
-            <button onClick={()=>setShow(s=>!s)} style={{position:"absolute",right:12,top:"50%",transform:"translateY(-50%)",background:"none",border:"none",color:"rgba(255,255,255,0.4)",cursor:"pointer",fontSize:16,padding:0}}>
-              {show?"🙈":"👁"}
-            </button>
-          </div>
-        </div>
-        <button onClick={()=>key.startsWith("sk-")&&onSave(key)} style={{...S.btn("primary"),opacity:key.startsWith("sk-")?1:0.4}}>Get Started</button>
-        <div style={{marginTop:20,fontSize:12,color:"rgba(255,255,255,0.25)",textAlign:"center",lineHeight:1.7}}>
-          Stored only in this browser's localStorage.<br/>
-          Get a key at <span style={{color:"#34D27B"}}>console.anthropic.com</span>
+      <div style={S.mdl} onClick={onClose}>
+        <div className="modal-sheet" style={S.mdlC} onClick={e=>e.stopPropagation()}>
+          <MHdr title="Google Sheets Sync" sub="Food, workouts and measurements" onClose={onClose} />
+          {!cfg ? <>
+            <div style={{fontSize:13,color:"rgba(255,255,255,0.55)",lineHeight:1.6,marginBottom:14}}>
+              Paste the sync token (the TOKEN line in the Apps Script).
+              The first sync merges what's on this phone with what's in the sheet.
+            </div>
+            <textarea value={code} onChange={e=>{setCode(e.target.value);setErr(null);}} rows={2}
+              placeholder="token"
+              style={{...S.inp,fontFamily:"ui-monospace,Menlo,monospace",fontSize:12,resize:"none",marginBottom:12}} />
+            {err&&<div style={{color:"#F87171",fontSize:13,marginBottom:12}}>{err}</div>}
+            <button style={S.btn("primary")} onClick={()=>{const c=parseSyncCode(code); if(!c) setErr("That doesn't look like a token."); else onConnect(c);}}>Connect</button>
+          </> : <>
+            <div style={{...S.card,marginBottom:16}}>
+              <div style={{fontSize:15,fontWeight:700,color:status.state==="error"?"#F87171":status.state==="syncing"?"#FBBF24":"#34D27B"}}>
+                {status.state==="syncing"?"Syncing…":status.state==="error"?"Sync problem":status.state==="waiting"?"Offline — will sync when back online":"Connected"}
+              </div>
+              <div style={{fontSize:12,color:"rgba(255,255,255,0.45)",marginTop:6,lineHeight:1.6}}>
+                {status.state==="error" ? status.msg : ago===null ? "Not synced yet" : "Last synced "+(ago<1?"just now":ago+" min ago")}
+              </div>
+            </div>
+            <div style={{fontSize:12,color:"rgba(255,255,255,0.35)",lineHeight:1.6,marginBottom:16}}>
+              Syncs when the app opens, every couple of minutes while it's open, and shortly after any change.
+              Rows added in the sheet appear here on the next sync. Goals aren't synced.
+            </div>
+            <button style={{...S.btn("primary"),marginBottom:10}} onClick={onSyncNow} disabled={status.state==="syncing"}>Sync now</button>
+            <button style={S.btn("danger")} onClick={onDisconnect}>Disconnect</button>
+          </>}
         </div>
       </div>
     );
@@ -1089,49 +1025,61 @@
       toastTimer.current=setTimeout(()=>setImportToast(null),undo?6000:ok?3500:5000);
     };
 
-    // Google Sheets auto-sync
-    const [sheetsUrl,setSheetsUrl]=useStorage("ft_sheets_url","");
-    const [sheetsToken,setSheetsToken]=useStorage("ft_sheets_token","");
-    const [syncState,setSyncState]=useState(null); // null | "syncing" | "ok" | "error" | "waiting" (offline)
-    const [syncNonce,setSyncNonce]=useState(0);
-    const lastNonce=useRef(0);
-    useEffect(()=>{
-      if(!sheetsUrl||!sheetsToken) return;
-      // A tap on the sync button (or coming back online) syncs at once; data changes wait 4s so edits batch up
-      const now=syncNonce!==lastNonce.current; lastNonce.current=syncNonce;
-      const t=setTimeout(()=>{
-        if(navigator.onLine===false){ setSyncState("waiting"); return; }
-        setSyncState("syncing");
-        syncToSheets(sheetsUrl,sheetsToken,buildSheetRows(foodLogs,workouts,measurements))
-          .then(()=>setSyncState("ok"))
-          .catch(e=>{
-            if(e.offline||navigator.onLine===false){ setSyncState("waiting"); return; } // retried when the connection returns
-            setSyncState("error"); showToast("Sheets sync: "+e.message,false);
-          });
-      }, now ? 0 : 4000);
-      return ()=>clearTimeout(t);
-    },[foodLogs,workouts,measurements,sheetsUrl,sheetsToken,syncNonce]);
-    useEffect(()=>{
-      const retry=()=>setSyncNonce(n=>n+1);
-      window.addEventListener("online",retry);
-      return ()=>window.removeEventListener("online",retry);
-    },[]);
-    const connectSheets=()=>{
-      const u=prompt("Paste your Apps Script web app URL (ends in /exec)",sheetsUrl||""); if(!u) return;
-      const k=prompt("Sync token (same as TOKEN in the script)",sheetsToken||""); if(!k) return;
-      setSheetsUrl(u.trim()); setSheetsToken(k.trim()); setSyncNonce(n=>n+1);
-    };
-    const onSyncButton=()=>{
-      if(!sheetsUrl||!sheetsToken) return connectSheets();
-      if(syncState==="error"){
-        const c=prompt("Last sync failed. Type R to retry, E to edit URL/token, or D to disconnect.","R");
-        if(!c) return;
-        const x=c.trim().toUpperCase();
-        if(x==="E") return connectSheets();
-        if(x==="D"){ setSheetsUrl(""); setSheetsToken(""); setSyncState(null); return; }
+    // ── Google Sheets two-way sync ──
+    const [syncCfg,setSyncCfg]=useStorage("ft_sync_v1",null);
+    const [showSyncModal,setShowSyncModal]=useState(false);
+    const [syncStatus,setSyncStatus]=useState(()=>({state:"idle",at:+(localStorage.getItem("ft_sync_last")||0)||null,msg:""}));
+    const stateRef=useRef(); stateRef.current={foodLogs,workouts,measurements};
+    const cfgRef=useRef(); cfgRef.current=syncCfg;
+    const settersRef=useRef(); settersRef.current={setFoodLogs,setWorkouts,setMeasurements};
+    const syncingRef=useRef(false), againRef=useRef(false);
+    const runSync=async()=>{
+      const cfg=cfgRef.current; if(!cfg) return;
+      if(syncingRef.current){ againRef.current=true; return; }
+      if(navigator.onLine===false){ setSyncStatus(s=>({...s,state:"waiting"})); return; }
+      syncingRef.current=true; setSyncStatus(s=>({...s,state:"syncing"}));
+      try {
+        const sent=stateRef.current, local=stateToRows(sent);
+        const d=diffRows(loadSnap(), local);
+        const server=await postSync(cfg,{upserts:d.upserts,deletes:d.deletes});
+        if(cfgRef.current!==cfg) return; // disconnected meanwhile
+        saveSnap(server);
+        const now=stateRef.current;
+        // keep anything changed on the phone while the request was out
+        const merged = now===sent ? server : applyDiff(server, diffRows(local, stateToRows(now)));
+        const next=rowsToState(merged, now);
+        const st=settersRef.current;
+        st.setFoodLogs(next.foodLogs); st.setWorkouts(next.workouts); st.setMeasurements(next.measurements);
+        const at=Date.now(); try{localStorage.setItem("ft_sync_last",String(at));}catch{}
+        setSyncStatus({state:"ok",at,msg:""});
+      } catch(e) {
+        if(e.offline||navigator.onLine===false) setSyncStatus(s=>({...s,state:"waiting"}));
+        else { setSyncStatus(s=>({...s,state:"error",msg:e.message})); showToast("Sheets sync: "+e.message,false); }
+      } finally {
+        syncingRef.current=false;
+        if(againRef.current){ againRef.current=false; setTimeout(()=>syncRef.current(),300); }
       }
-      setSyncNonce(n=>n+1);
     };
+    const syncRef=useRef(); syncRef.current=runSync;
+    // Push shortly after local changes
+    useEffect(()=>{
+      if(!syncCfg) return;
+      const snap=loadSnap(); if(!snap) return;
+      if(diffRows(snap, stateToRows({foodLogs,workouts,measurements})).count===0) return;
+      const t=setTimeout(()=>syncRef.current(),2000);
+      return ()=>clearTimeout(t);
+    },[foodLogs,workouts,measurements,syncCfg]);
+    // Pull on open, when coming back to the app or back online, and every 2 minutes while open
+    useEffect(()=>{
+      if(!syncCfg) return;
+      syncRef.current();
+      const onVis=()=>{ if(document.visibilityState==="visible") syncRef.current(); };
+      const onOnline=()=>syncRef.current();
+      document.addEventListener("visibilitychange",onVis);
+      window.addEventListener("online",onOnline);
+      const iv=setInterval(()=>{ if(document.visibilityState==="visible") syncRef.current(); },120000);
+      return ()=>{ document.removeEventListener("visibilitychange",onVis); window.removeEventListener("online",onOnline); clearInterval(iv); };
+    },[syncCfg]);
 
     if(!apiKey) return <ApiKeyScreen onSave={setApiKey} />;
 
@@ -1239,12 +1187,11 @@
                 style={{background:"rgba(96,165,250,0.12)",border:"1px solid rgba(96,165,250,0.25)",borderRadius:12,color:"#60A5FA",fontSize:14,fontWeight:700,cursor:"pointer",padding:"8px 12px",lineHeight:1}}>
                 ⬇ Backup
               </button>
-              <button onClick={onSyncButton}
-                onContextMenu={e=>{e.preventDefault(); if(sheetsUrl&&confirm("Disconnect Google Sheets sync?")){setSheetsUrl("");setSheetsToken("");setSyncState(null);}}}
-                title={sheetsUrl?"Synced to Google Sheets — tap to sync now":"Connect Google Sheets"}
-                style={{background:"rgba(52,210,123,0.12)",border:"1px solid "+(syncState==="error"?"rgba(248,113,113,0.4)":"rgba(52,210,123,0.25)"),borderRadius:12,
-                  color:syncState==="error"?"#F87171":"#34D27B",fontSize:14,fontWeight:700,cursor:"pointer",padding:"8px 12px",lineHeight:1}}>
-                {!sheetsUrl?"☁ Sheets":syncState==="syncing"?"☁ …":syncState==="waiting"?"☁ ⏳":syncState==="error"?"☁ !":"☁ ✓"}
+              <button onClick={()=>setShowSyncModal(true)}
+                title={syncCfg?"Google Sheets sync":"Connect Google Sheets"}
+                style={{background:"rgba(52,210,123,0.12)",border:"1px solid "+(syncStatus.state==="error"?"rgba(248,113,113,0.4)":"rgba(52,210,123,0.25)"),borderRadius:12,
+                  color:syncStatus.state==="error"?"#F87171":"#34D27B",fontSize:14,fontWeight:700,cursor:"pointer",padding:"8px 12px",lineHeight:1}}>
+                {!syncCfg?"☁ Sheets":syncStatus.state==="syncing"?"☁ …":syncStatus.state==="waiting"?"☁ ⏳":syncStatus.state==="error"?"☁ !":"☁ ✓"}
               </button>
               <button onClick={()=>setShowGoalsModal(true)} style={{background:"rgba(52,210,123,0.12)",border:"1px solid rgba(52,210,123,0.25)",borderRadius:12,color:"#34D27B",fontSize:18,cursor:"pointer",padding:"8px 10px",lineHeight:1}}>⚙️</button>
             </div>
@@ -1946,6 +1893,11 @@ ${dataContext}`;
 
         {(showMeasureModal||editMeasure)&&<MeasureModal editItem={editMeasure} onSave={saveMeasure} onClose={closeMeasureModal} />}
         {(showWorkoutModal||editWorkout)&&<WorkoutModal workouts={workouts} editItem={editWorkout} onSave={saveWorkout} onClose={closeWorkoutModal} />}
+        {showSyncModal&&<SyncModal cfg={syncCfg} status={syncStatus}
+          onConnect={c=>{saveSnap(null);try{localStorage.removeItem("ft_sheets_url");localStorage.removeItem("ft_sheets_token");}catch{}setSyncStatus({state:"idle",at:null,msg:""});setSyncCfg(c);}}
+          onDisconnect={()=>{setSyncCfg(null);saveSnap(null);setSyncStatus({state:"idle",at:null,msg:""});setShowSyncModal(false);}}
+          onSyncNow={()=>syncRef.current()}
+          onClose={()=>setShowSyncModal(false)} />}
         {showGoalsModal&&<GoalsModal goals={goals} onSave={g=>{setGoals(g);setShowGoalsModal(false);}} onClose={()=>setShowGoalsModal(false)} apiKey={apiKey} onChangeApiKey={setApiKey} />}
       </div>
     );
