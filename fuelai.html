@@ -198,7 +198,9 @@
   };
   const SYNC_NUMERIC = new Set(["calories","protein","carbs","fat","duration","weight","waist"]);
   const SNAP_KEY = "ft_sync_snapshot_v1";
-  const DEFAULT_SYNC_URL = "https://script.google.com/macros/s/AKfycbxi10HW4mxhK7Q7AFCmAWZtwPilYKnYGz9qrZEnXYFZbi8trebE3vrujIJvEwI1TZAK/exec";
+  const DEFAULT_SYNC_URL = "https://script.google.com/macros/s/AKfycbyhlNwq3-J9YidNdi0ndBYbSs1l9uE6mRFYiNtLN3pRQLIk006oy5a6sOtbZSrqTGvr/exec";
+  // Earlier deployments of the script; a phone connected to one is moved to the current URL
+  const OLD_SYNC_URLS = ["https://script.google.com/macros/s/AKfycbxi10HW4mxhK7Q7AFCmAWZtwPilYKnYGz9qrZEnXYFZbi8trebE3vrujIJvEwI1TZAK/exec"];
 
   function exercisesToText(exs) {
     return (exs||[]).map(e=>e.name+(e.sets?" "+e.sets+"x"+e.reps:"")+(e.weight?" @"+e.weight+"lbs":"")).join("; ");
@@ -286,14 +288,15 @@
   function parseSyncCode(code) {
     const s = String(code||"").trim();
     const i = s.lastIndexOf("#");
-    if (i<0) return /^[A-Za-z0-9_-]{8,}$/.test(s) ? {url:DEFAULT_SYNC_URL, token:s} : null;
+    if (i<0) return /^[A-Za-z0-9_-]{8,}$/.test(s) ? {url:null, token:s} : null;
     const url = s.slice(0,i).trim(), token = s.slice(i+1).trim();
     if (!/^https:\/\/script\.google(usercontent)?\.com\//.test(url) || !token) return null;
     return {url, token};
   }
   async function postSync(cfg, payload) {
     let res, data;
-    try { res = await fetch(cfg.url, {method:"POST", body:JSON.stringify({token:cfg.token, ...payload})}); }
+    const url = (!cfg.url || OLD_SYNC_URLS.includes(cfg.url)) ? DEFAULT_SYNC_URL : cfg.url;
+    try { res = await fetch(url, {method:"POST", body:JSON.stringify({token:cfg.token, ...payload})}); }
     catch(e) { const err=new Error("Can't reach the sheet ("+e.message+")"); err.offline=true; throw err; }
     try { data = await res.json(); } catch { throw new Error("Unexpected reply from the sheet (status "+res.status+"). Is the script deployed with access 'Anyone'?"); }
     if (!data.ok) throw new Error(data.error||"Sync failed");
