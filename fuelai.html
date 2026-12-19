@@ -211,10 +211,16 @@
       return {name:(m&&m[1])||t, sets:(m&&m[2])||"", reps:(m&&m[3])||"", weight:(m&&m[4])||""};
     });
   }
+  // "Fri Aug 05 2022 00:00:00 GMT-0400 (…)" -> "2022-08-05" (an old sync script wrote dates out like this)
+  const MON = {Jan:"01",Feb:"02",Mar:"03",Apr:"04",May:"05",Jun:"06",Jul:"07",Aug:"08",Sep:"09",Oct:"10",Nov:"11",Dec:"12"};
+  function fixDate(v) {
+    const m = /^[A-Z][a-z]{2} ([A-Z][a-z]{2}) (\d{2}) (\d{4}) \d{2}:\d{2}:\d{2} GMT/.exec(String(v||""));
+    return m && MON[m[1]] ? m[3]+"-"+MON[m[1]]+"-"+m[2] : v;
+  }
   function normRow(kind, r) {
     const o = {};
     SYNC_FIELDS[kind].forEach(f=>{
-      const v = r[f];
+      const v = f==="date" ? fixDate(r[f]) : r[f];
       if (SYNC_NUMERIC.has(f)) o[f] = (v===""||v==null||isNaN(+v)) ? "" : +v;
       else o[f] = v==null ? "" : String(v);
     });
