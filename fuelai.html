@@ -344,6 +344,188 @@
     );
   }
 
+
+
+  // CSV parsing helper — handles quoted fields
+  function parseCSVRow(line) {
+    const fields = [];
+    let cur = "", inQ = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === '"') {
+        if (inQ && line[i+1] === '"') { cur += '"'; i++; }
+        else inQ = !inQ;
+      } else if (ch === ',' && !inQ) {
+        fields.push(cur.trim()); cur = "";
+      } else cur += ch;
+    }
+    fields.push(cur.trim());
+    return fields;
+  }
+
+  function importFoodCSV(file, foodLogs, setFoodLogs, onDone) {
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      const lines = e.target.result.split(/\r?\n/).filter(l => l.trim());
+      let imported = 0, skipped = 0;
+      const next = { ...foodLogs };
+      lines.slice(1).forEach(line => {
+        const [date, meal, name, calories, protein, carbs, fat] = parseCSVRow(line);
+        if (!date || !meal || !name || !MEALS.includes(meal)) { skipped++; return; }
+        const food = {
+          id: Date.now() + Math.random(),
+          name,
+          calories: +calories || 0,
+          protein:  +protein  || 0,
+          carbs:    +carbs    || 0,
+          fat:      +fat      || 0,
+        };
+        if (!next[date]) next[date] = {};
+        if (!next[date][meal]) next[date][meal] = [];
+        next[date][meal].push(food);
+        imported++;
+      });
+      setFoodLogs(next);
+      onDone(imported, skipped);
+    };
+    reader.readAsText(file);
+  }
+
+  function importWorkoutsCSV(file, workouts, setWorkouts, onDone) {
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      const lines = e.target.result.split(/\r?\n/).filter(l => l.trim());
+      let imported = 0, skipped = 0;
+      const added = [];
+      lines.slice(1).forEach(line => {
+        const [date, name, type, muscleGroup, duration, calories, notes] = parseCSVRow(line);
+        if (!date || !name) { skipped++; return; }
+        added.push({
+          id: Date.now() + Math.random(),
+          date, name, type: type || "Other",
+          muscleGroup: muscleGroup || "Full Body",
+          duration: +duration || 0,
+          calories: +calories || 0,
+          notes: notes || "",
+          exercises: [],
+        });
+        imported++;
+      });
+      setWorkouts([...added].sort((a,b) => b.date.localeCompare(a.date)));
+      onDone(imported, skipped);
+    };
+    reader.readAsText(file);
+  }
+
+  function importMeasurementsCSV(file, setMeasurements, onDone) {
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      const lines = e.target.result.split(/\r?\n/).filter(l => l.trim());
+      let imported = 0, skipped = 0;
+      const added = [];
+      lines.slice(1).forEach(line => {
+        const [date, weight, waist, notes] = parseCSVRow(line);
+        if (!date || (!weight && !waist)) { skipped++; return; }
+        added.push({ id: Date.now()+Math.random(), date, weight:weight?+weight:null, waist:waist?+waist:null, notes:notes||"" });
+        imported++;
+      });
+      setMeasurements([...added].sort((a,b) => b.date.localeCompare(a.date)));
+      onDone(imported, skipped);
+    };
+    reader.readAsText(file);
+  }
+
+  // Styles
+  const S = {
+    app:  {fontFamily:"'SF Pro Display',-apple-system,BlinkMacSystemFont,sans-serif",background:"#080C10",minHeight:"100dvh",color:"#fff",maxWidth:430,margin:"0 auto",position:"relative"},
+    hdr:  {padding:"calc(52px + env(safe-area-inset-top,0px)) 20px 16px"},
+    card: {background:"rgba(255,255,255,0.04)",borderRadius:18,padding:18,border:"1px solid rgba(255,255,255,0.07)",marginBottom:14},
+    secT: {fontSize:11,color:"rgba(255,255,255,0.35)",textTransform:"uppercase",letterSpacing:1.5,marginBottom:14,fontWeight:700},
+    btn:  (v="primary")=>({
+      background: v==="primary"?"linear-gradient(135deg,#34D27B,#22C55E)":v==="danger"?"rgba(248,113,113,0.15)":"rgba(255,255,255,0.07)",
+      border: v==="danger"?"1px solid rgba(248,113,113,0.3)":v==="primary"?"none":"1px solid rgba(255,255,255,0.1)",
+      borderRadius:13, color:v==="danger"?"#F87171":"#fff", fontWeight:700, fontSize:14, padding:"13px 20px",
+      cursor:"pointer", width:"100%", letterSpacing:0.2, WebkitAppearance:"none",
+    }),
+    inp:  {background:"rgba(255,255,255,0.06)",border:"1px solid rgba(255,255,255,0.1)",borderRadius:11,color:"#fff",fontSize:15,padding:"11px 13px",width:"100%",outline:"none",boxSizing:"border-box",WebkitAppearance:"none"},
+    lbl:  {fontSize:11,color:"rgba(255,255,255,0.4)",textTransform:"uppercase",letterSpacing:1,marginBottom:6,display:"block",fontWeight:600},
+    mdl:  {position:"fixed",inset:0,background:"rgba(0,0,0,0.8)",backdropFilter:"blur(10px)",WebkitBackdropFilter:"blur(10px)",zIndex:100,display:"flex",alignItems:"flex-end"},
+    mdlC: {background:"#111820",borderRadius:"22px 22px 0 0",padding:"22px 20px",paddingBottom:"max(40px,calc(20px + env(safe-area-inset-bottom)))",width:"100%",border:"1px solid rgba(255,255,255,0.09)",maxHeight:"92dvh",overflowY:"auto",boxSizing:"border-box"},
+    pill: (c)=>({display:"inline-flex",alignItems:"center",padding:"3px 10px",borderRadius:20,fontSize:11,fontWeight:700,background:c+"18",color:c,border:"1px solid "+c+"33"}),
+    nav:  {position:"fixed",bottom:0,left:"50%",transform:"translateX(-50%)",width:"100%",maxWidth:430,background:"rgba(8,12,16,0.95)",backdropFilter:"blur(20px)",WebkitBackdropFilter:"blur(20px)",borderTop:"1px solid rgba(255,255,255,0.07)",display:"flex",paddingTop:10,paddingBottom:"max(24px,env(safe-area-inset-bottom,16px))",zIndex:50},
+    navI: (a)=>({flex:1,textAlign:"center",cursor:"pointer",color:a?"#34D27B":"rgba(255,255,255,0.28)",fontSize:10,fontWeight:700,textTransform:"uppercase",letterSpacing:0.8}),
+    xBtn: {background:"none",border:"none",color:"rgba(255,255,255,0.25)",cursor:"pointer",fontSize:22,padding:"0 4px",lineHeight:1},
+    closeBtn: {background:"none",border:"none",color:"rgba(255,255,255,0.4)",fontSize:28,cursor:"pointer",lineHeight:1,padding:"0 4px"},
+  };
+
+  // Small components
+  function MacroBar({label,current,goal,color}) {
+    const pct = Math.min(current/goal,1);
+    return (
+      <div style={{marginBottom:10}}>
+        <div style={{display:"flex",justifyContent:"space-between",marginBottom:5}}>
+          <span style={{color,fontSize:12,fontWeight:700,textTransform:"uppercase",letterSpacing:1}}>{label}</span>
+          <span style={{color:"rgba(255,255,255,0.45)",fontSize:12}}>{Math.round(current)}g / {goal}g</span>
+        </div>
+        <div style={{height:5,borderRadius:3,background:"rgba(255,255,255,0.08)"}}>
+          <div style={{height:"100%",borderRadius:3,background:color,width:(pct*100)+"%",transition:"width 0.5s ease"}} />
+        </div>
+      </div>
+    );
+  }
+
+  function ConfidenceBadge({confidence}) {
+    const map={high:["#34D27B","✓ High"],medium:["#FBBF24","~ Medium"],low:["#F87171","⚠ Low"]};
+    const [c,l]=map[confidence]||map.medium;
+    return <span style={{fontSize:11,fontWeight:700,color:c,background:c+"18",border:"1px solid "+c+"33",borderRadius:20,padding:"2px 9px"}}>{l} confidence</span>;
+  }
+
+  function Spinner() {
+    return <div style={{width:16,height:16,border:"2px solid rgba(255,255,255,0.3)",borderTop:"2px solid #fff",borderRadius:"50%",animation:"spin 0.7s linear infinite",display:"inline-block"}} />;
+  }
+
+  function MHdr({title,sub,onClose}) {
+    return (
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:20}}>
+        <div>
+          <div style={{fontSize:19,fontWeight:800}}>{title}</div>
+          {sub && <div style={{fontSize:12,color:"rgba(255,255,255,0.35)",marginTop:2}}>{sub}</div>}
+        </div>
+        <button onClick={onClose} style={S.closeBtn}>×</button>
+      </div>
+    );
+  }
+
+  // API Key screen
+  function ApiKeyScreen({onSave}) {
+    const [key,setKey]=useState("");
+    const [show,setShow]=useState(false);
+    return (
+      <div style={{...S.app,display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",padding:"40px 28px",minHeight:"100dvh"}}>
+        <div style={{fontSize:52,marginBottom:20}}>⚡</div>
+        <div style={{fontSize:26,fontWeight:900,marginBottom:8,letterSpacing:-0.5}}>FuelAI</div>
+        <div style={{fontSize:14,color:"rgba(255,255,255,0.45)",marginBottom:36,textAlign:"center",lineHeight:1.6}}>
+          AI-powered calorie and macro tracking.<br/>Enter your Anthropic API key to get started.
+        </div>
+        <div style={{width:"100%",marginBottom:12}}>
+          <label style={S.lbl}>Anthropic API Key</label>
+          <div style={{position:"relative"}}>
+            <input style={{...S.inp,paddingRight:44}} type={show?"text":"password"} placeholder="sk-ant-..."
+              value={key} onChange={e=>setKey(e.target.value)} autoComplete="off" autoCorrect="off" spellCheck="false" />
+            <button onClick={()=>setShow(s=>!s)} style={{position:"absolute",right:12,top:"50%",transform:"translateY(-50%)",background:"none",border:"none",color:"rgba(255,255,255,0.4)",cursor:"pointer",fontSize:16,padding:0}}>
+              {show?"🙈":"👁"}
+            </button>
+          </div>
+        </div>
+        <button onClick={()=>key.startsWith("sk-")&&onSave(key)} style={{...S.btn("primary"),opacity:key.startsWith("sk-")?1:0.4}}>Get Started</button>
+        <div style={{marginTop:20,fontSize:12,color:"rgba(255,255,255,0.25)",textAlign:"center",lineHeight:1.7}}>
+          Stored only in this browser's localStorage.<br/>
+          Get a key at <span style={{color:"#34D27B"}}>console.anthropic.com</span>
+        </div>
+      </div>
+    );
+  }
+
   // Food modal — add or edit a food: AI (describe / photo), saved foods and past meals, or typed numbers
   function FoodModal({meal, date, onAdd, onQuickAdd, onCopyMeal, onClose, apiKey, editItem, foodLogs, favs, onToggleFav}) {
     const isEdit = !!editItem;
